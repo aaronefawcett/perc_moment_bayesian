@@ -1,0 +1,212 @@
+---
+title: "Wk5_Slide_Deck"
+author: "Aaron Fawcett"
+date: "2026-04-17"
+output: pdf_document
+---
+
+```{r, message=FALSE, warning=FALSE}
+library(rjags)
+library(tidyverse)
+library(ggplot2)
+library(bayesplot)
+
+source("DBDA2E-utilities.R") # must include for knitting
+```
+
+```{r}
+dat <- read.csv("pm3_summary_updated.csv")
+```
+
+
+SOA is strictly positive, therefore, I log-transform the means prior to analysis.
+
+Transforming the mean also requires transforming the standard error (Casella & Berger, 2002).
+
+$$SE(log(\bar{x}))\approx \frac{SE(\bar{x})}{(\bar{x})}=\frac{SD(\bar{x})/{\sqrt{n}}}{(\bar{x})}$$
+
+```{r}
+n_trials <- 150 # number of trials per task
+
+# Log scale means by task
+task_means <- log(dat[, c('int_mean', 'sim_mean')])
+
+# Delta method SE on log scale
+task_errors <- (dat[, c('int_std', 'sim_std')] / sqrt(n_trials)) /
+  dat[, c('int_mean', 'sim_mean')]
+```
+
+$$
+\begin{align*}
+\mathbf{y}_i &\sim \text{N}_{2}\left((\mu_1, \mu_2),\ \begin{bmatrix} \sigma_1^2 & r\sigma_1\sigma_2 \\ r\sigma_1\sigma_2 & \sigma_2^2 \end{bmatrix}\right)\\
+\mu_1, \mu_2 &\sim \text{Gaussian}(0, 0.001)\\
+\sigma_1, \sigma_2 &\sim \text{InvSqrtGamma}(0.001, 0.001)\\
+r &\sim \text{Uniform}(-1, 1)\\
+\bar{x}_{ij} &\sim \text{Gaussian}(y_{ij}, \lambda^e_{ij})\\
+\lambda^e_{ij} & = 1/SE^2_{ij} \\
+\hat{\mathbf{y}} &\sim \text{N}_{2}\left( \begin{pmatrix} \mu_1 \\ \mu_2 \end{pmatrix}, \begin{bmatrix} \sigma_1^2 & r\sigma_1\sigma_2 \\ r\sigma_1\sigma_2 & \sigma_2^2 \end{bmatrix} \right)
+\end{align*}
+$$
+
+```{r}
+model_string <- "model{
+  for (i in 1:n){
+    y[i,1:2] ~ dmnorm(mu[], TI[,])
+      for (j in 1:2){
+        lambdaerror[i,j] <- 1/pow(task_errors[i,j], 2)
+        x[i,j] ~ dnorm(y[i,j], lambdaerror[i,j])
+      }
+  }
+  mu[1] ~ dnorm(0,.001)
+  mu[2] ~ dnorm(0,.001)
+  lambda[1] ~ dgamma(.001,.001)
+  lambda[2] ~ dgamma(.001,.001)
+  r ~ dunif(-1,1)
+  sigma[1] <- 1/sqrt(lambda[1])
+  sigma[2] <- 1/sqrt(lambda[2])
+  T[1,1] <- 1/lambda[1]
+  T[1,2] <- r*sigma[1]*sigma[2]
+  T[2,1] <- r*sigma[1]*sigma[2]
+  T[2,2] <- 1/lambda[2]
+  TI[1:2,1:2] <- inverse(T[1:2,1:2])
+  postPred[1:2] ~ dmnorm(mu[], TI[,])
+}"
+```
+
+```{r}
+x <- as.matrix(task_means)
+task_errors <- as.matrix(task_errors)
+n <- nrow(dat)
+
+data_list <- list(
+  x = x,
+  task_errors = task_errors,
+  n = n
+)
+
+inits <- list(r = 0, mu = c(0, 0), lambda = c(1, 1))
+```
+
+```{r}
+model_fit <- jags.model(
+  textConnection(model_string),
+  data = data_list,
+  inits = inits,
+  n.chains = 2,
+  quiet = TRUE
+)
+
+samps <- coda.samples(
+  model_fit,
+  variable.names = c("r", "mu", "sigma", "postPred"),
+  n.iter = 5000
+)
+```
+
+```{r}
+df_samps <- as.data.frame(as.matrix(samps))
+```
+
+```{r}
+get_mode <- function(x){
+  dens <- density(x)
+  dens$x[which.max(dens$y)]
+}
+
+mean_r  <- mean(df_samps$r)
+mode_r  <- get_mode(df_samps$r)
+ci_r    <- quantile(df_samps$r, c(0.025, 0.975))
+
+cat("Mean:", round(mean_r, 3), "\n")
+cat("Mode:", round(mode_r, 3), "\n")
+cat("95% CI:", round(ci_r, 3), "\n")
+```
+
+```{r}
+ggplot(df_samps, aes(x = r)) +
+  
+  geom_density(fill = "lightblue", alpha = 0.5) +
+  
+  geom_vline(aes(xintercept = mean_r, color = "Mean"),
+             linetype = "dashed") +
+  geom_vline(aes(xintercept = mode_r, color = "Mode"),
+             linetype = "dotted") +
+  
+  scale_color_manual(values = c("Mean" = "darkred", "Mode" = "darkblue")) +
+  
+  annotate("pointrange",
+           x = mean_r,
+           xmin = ci_r[1], xmax = ci_r[2],
+           y = 0.05,
+           color = "red",
+           alpha = 0.5) +
+  
+  labs(title = "Posterior Distribution of Correlation (r)",
+       subtitle = paste0("95% CI: [", round(ci_r[1], 3), ", ",
+                         round(ci_r[2], 3), "]",
+                         "\nMean: ", round(mean_r, 3),
+                         "\nMode: ", round(mode_r, 3)),
+       x = "Correlation (r)", y = "Density") +
+  
+  xlim(-1, 1) +
+  
+  theme_minimal() +
+  
+  theme(legend.title = element_blank())
+```
+
+```{r}
+Hz      <- 160
+refresh <- (1 / Hz) * 1000  # ms per frame
+
+postpred_df <- data.frame(
+  int = exp(df_samps$`postPred[1]`) * refresh,
+  sim = exp(df_samps$`postPred[2]`) * refresh
+)
+
+mode_int_pp <- get_mode(postpred_df$int)
+mode_sim_pp <- get_mode(postpred_df$sim)
+
+ggplot(postpred_df) +
+  geom_density(aes(x = int, fill = "Integration"), alpha = 0.5) +
+  geom_density(aes(x = sim, fill = "Simultaneity"), alpha = 0.5) +
+  geom_vline(xintercept = mode_int_pp, color = "red", linetype = "dashed") +
+  geom_vline(xintercept = mode_sim_pp, color = "black", linetype = "dashed") +
+  scale_fill_manual(values = c("Integration" = "lightblue", "Simultaneity" = "lightgreen")) +
+  labs(title = "Posterior Predictive Distribution",
+       subtitle = paste0("Integration Mode: ", round(mode_int_pp, 1), " ms",
+                         "\nSimultaneity Mode: ", round(mode_sim_pp, 1), " ms"),
+       x = "SOA (ms)", y = "Density", fill = "Task") +
+  theme_minimal()
+```
+
+```{r}
+prior_at_0 <- dunif(0, -1, 1)  # = 0.5
+
+post_dens <- density(df_samps$r, from = -1, to = 1)
+post_at_0 <- approx(post_dens$x, post_dens$y, xout = 0)$y
+
+BF10 <- prior_at_0 / post_at_0  # evidence for correlation
+BF01 <- post_at_0 / prior_at_0  # evidence for no correlation
+
+cat("BF10:", round(BF10, 3), "\n")
+cat("BF01:", round(BF01, 3), "\n")
+```
+
+
+
+```{r}
+Hz      <- 160
+refresh <- (1 / Hz) * 1000  # ms per frame
+
+ggplot() +
+  geom_point(data = dat, aes(x = sim_mean * refresh, y = int_mean * refresh)) +
+  geom_smooth(data = dat, aes(x = sim_mean * refresh, y = int_mean * refresh), 
+              method = "lm", se = FALSE, color = "blue", linewidth = .5) +
+  labs(title = "Scatter Plot of Mean SOA by Task",
+       x = "Integration Mean SOA (ms)",
+       y = "Simultaneity Mean SOA (ms)") +
+  theme_minimal()
+```
+
+

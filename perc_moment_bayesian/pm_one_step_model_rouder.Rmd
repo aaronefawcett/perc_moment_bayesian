@@ -1,0 +1,329 @@
+---
+title: "wk5_slide_deck_SPCL"
+author: "Aaron Fawcett"
+date: "2026-04-25"
+output: pdf_document
+---
+
+$$
+\begin{align*}
+
+\mathbf{Y}_{ijl} &\sim \text{N}(\theta_{ij}, \tau_{j}^{2}) \\
+
+\begin{pmatrix} \theta_{i1} \\ \theta_{i2} \end{pmatrix} &\sim \text{N}_{2}\left( \begin{pmatrix} \mu_1 \\ \mu_2 \end{pmatrix}, \begin{bmatrix} \sigma_1^2 & \rho\sigma_1\sigma_2 \\ \rho\sigma_1\sigma_2 & \sigma_2^2 \end{bmatrix} \right) \\
+
+\tau_{j}^{2} & \sim \text{Scaled-Inverse-}\chi^{2}(1, t_{j}^{2}) \\
+
+\mu_j & \sim \text{N}(c_{j}, d_{j}^2) \\
+
+\sigma_{j} & \sim \text{Uniform}(l_{j}, u_{j}) \\
+
+\rho & \sim \text{Uniform}(-1, 1) \\
+
+\hat{\mathbf{y}} &\sim \text{N}_{2}\left( \begin{pmatrix} \mu_1 \\ \mu_2 \end{pmatrix}, \begin{bmatrix} \sigma_1^2 & \rho\sigma_1\sigma_2 \\ \rho\sigma_1\sigma_2 & \sigma_2^2 \end{bmatrix} \right)
+
+\end{align*}
+$$
+
+```{r, warning=FALSE, message=FALSE}
+library(rjags)
+library(tidyverse)
+
+link <- "https://raw.githubusercontent.com/specl/hcor/refs/heads/main/hCor.R"
+source(url(link))
+
+select <- dplyr::select
+```
+
+Load in the raw data for the two tasks. This dataset contains all trial-level data, which allows us to perform a one-step analysis that models the trial-level data directly, rather than summarizing it into means and standard errors first.
+
+```{r}
+dat <- read.csv(
+  "C:/Users/manxo/COGS 214 bayesian cog model/PercMoment/pm3_all_updated.csv"
+)
+```
+
+I need to convert the subject IDs and task types into integers for JAGS, and I also need to select only the relevant columns for analysis (subject, task, and SOA).
+
+```{r}
+dat_clean <- dat %>%
+  mutate(sub  = as.integer(factor(pid, levels = unique(pid))),
+         task = as.integer(factor(taskType)),
+         y    = as.numeric(soa)) %>%
+  select(sub, task, y)
+```
+
+Psychopy, the python library used to run the experiment, shows stimuli based on frame rate. Here, I convert the SOA from frames to milliseconds (ms).
+
+```{r}
+Hz      <- 160
+refresh <- (1 / Hz) * 1000  # ms per frame
+
+dat_ms <- dat_clean %>%
+  mutate(y = y * refresh)
+```
+
+Let's get an understanding of the mean and standard deviation by task from the data.
+
+```{r}
+dat_ms %>%
+  group_by(task) %>%
+  summarise(mean_y = mean(y),
+            sd_y   = sd(y))
+```
+
+I create a function to calculate the mode.
+
+```{r}
+get_mode <- function(x){
+  dens <- density(x)
+  dens$x[which.max(dens$y)]
+}
+```
+
+I express my prior beliefs about the parameters in the model.
+
+$\tau_{j}^2$ represents the *within-person* trial-to-trial noise for the jth task  
+$\sigma_{j}^2$ represents the *between-person* variability in the true mean SOA for the jth task  
+$\rho$ represents the correlation between the true mean SOA for the two tasks across individuals  
+
+```{r}
+prior <- list(
+  # SD is a mix of both between and within person variability and ranges
+  # from ~14ms and ~20ms. Since SD = tau + sigma, then tau < 14ms.
+  # I set tau to be below the observed SD, acknowledging that some variability is between people.
+  tau.scale = c(10, 10),
+
+  # Observed means are between ~35ms and ~37ms
+  mu.m = c(35, 37),
+
+  # Observed SD is between ~14ms and ~20ms, so I set the upper bound to be
+  # above that, but not unreasonably high.
+  mu.sd = c(50, 50),
+
+  # Let's ensure that the lower bound is positive and the upper bound is
+  # reasonable given the observed data.
+  sig.lower = c(1, 1),
+  sig.upper = c(50, 50)
+)
+```
+
+Referencing the `hCor` package, we can perform both a conventional analysis and a Bayesian hierarchical analysis to estimate the correlation between the two tasks.
+
+```{r, warning=FALSE, message=FALSE}
+# Conventional analysis
+conv <- hcorConv(dat_ms)
+
+# Bayesian hierarchical analysis
+chains <- hcorRun(dat_ms, prior)
+```
+
+```{r}
+CI <- quantile(hcorRho(chains), p = c(.025, .975))
+```
+
+I convert the MCMC samples from the JAGS model into a data frame for easier manipulation and plotting.
+
+```{r}
+df_chains <- as.data.frame(as.matrix(chains$BUGSoutput$sims.matrix))
+```
+
+Plot the posterior distribution of the correlation parameter $\rho$.
+
+```{r, warning=FALSE, message=FALSE}
+ggplot(df_chains, aes(x = rho)) +
+
+  geom_density(fill = "lightblue", alpha = 0.5) +
+
+  geom_vline(aes(xintercept = mean(df_chains$rho), color = "Mean"),
+             linetype = "dashed") +
+  geom_vline(aes(xintercept = get_mode(df_chains$rho), color = "Mode"),
+             linetype = "dotted") +
+
+  scale_color_manual(values = c("Mean" = "darkred", "Mode" = "darkblue")) +
+
+  annotate("pointrange",
+           x    = mean(df_chains$rho),
+           xmin = CI[1], xmax = CI[2],
+           y    = 0.05,
+           color = "red",
+           alpha = 0.5) +
+
+  labs(title = "Posterior Distribution of Correlation (ρ)",
+       subtitle = paste0("95% CI: [", round(CI[1], 3), ", ",
+                         round(CI[2], 3), "]",
+                         "\nMean: ", round(mean(df_chains$rho), 3),
+                         "\nMode: ", round(get_mode(df_chains$rho), 3)),
+       x = "Correlation (ρ)", y = "Density") +
+
+  xlim(-1, 1) +
+
+  theme_minimal() +
+
+  theme(legend.title = element_blank())
+```
+
+So what does this tell us about the reliability of these tasks?
+
+One way to think about it is the ratio of the between-person variability, which is captured by $\sigma_j^2$, to the total variability, which is the sum of the between-person and within-person variability ($\sigma_j^2 + \tau_j^2$).
+
+$$
+\begin{align*}
+\text{Reliability}_j &= \frac{\sigma_j^2}{\sigma_j^2 + \tau_j^2} \\
+\end{align*}
+$$
+
+```{r}
+# tau is the within-person trial noise (noise in the task)
+# sigma is the between-person (individual differences) variability
+
+# reliability of the integration task
+sigma_int <- mean(df_chains$`sigma[1]`)^2          # sigma^2
+tau_int   <- mean(1 / sqrt(df_chains$`pTau[1]`))^2 # tau^2
+reliability_int <- sigma_int / (sigma_int + tau_int)
+
+# reliability of the simultaneity task
+sigma_sim <- mean(df_chains$`sigma[2]`)^2          # sigma^2
+tau_sim   <- mean(1 / sqrt(df_chains$`pTau[2]`))^2 # tau^2
+reliability_sim <- sigma_sim / (sigma_sim + tau_sim)
+
+cbind(Integration = reliability_int, Simultaneity = reliability_sim)
+```
+
+These values suggest that roughly half of the observed variance in the data is individual differences and half is noise.
+
+```{r}
+model_string <- "
+model{
+  for (i in 1:I){
+    for (j in 1:2){
+      ybar[i,j] ~ dnorm(theta[i,j], L[i,j] * pTau[j])
+      V[i,j] ~ dgamma((L[i,j] - 1) / 2, .5 * (L[i,j] - 1) * pTau[j])
+    }
+  }
+
+  for (i in 1:I){
+    theta[i, 1:2] ~ dmnorm(mu, Omega)
+  }
+
+  for (j in 1:2){
+    mu[j]    ~ dnorm(mu.m[j], 1 / mu.sd[j]^2)
+    sigma[j] ~ dunif(sig.lower[j], sig.upper[j])
+    pTau[j]  ~ dgamma(.5, .5 * tau.scale[j]^2)
+  }
+
+  a          <- 1 / (1 - rho^2)
+  Omega[1,1] <- a / sigma[1]^2
+  Omega[2,2] <- a / sigma[2]^2
+  Omega[1,2] <- -(rho * a) / (sigma[1] * sigma[2])
+  Omega[2,1] <- Omega[1,2]
+
+  rho ~ dunif(-1, 1)
+
+  for (i in 1:I){
+    postPred[i, 1:2] ~ dmnorm(mu, Omega)
+  }
+}"
+```
+
+```{r}
+dat_ms <- dat_ms %>% 
+  mutate(y = log(y))
+
+ybar <- dat_ms %>%
+  group_by(sub, task) %>%
+  summarise(mean_y = mean(y), .groups = "drop") %>%
+  pivot_wider(names_from = task, values_from = mean_y) %>%
+  select(-sub) %>%
+  as.matrix()
+
+V <- dat_ms %>%
+  group_by(sub, task) %>%
+  summarise(var_y = var(y), .groups = "drop") %>%
+  pivot_wider(names_from = task, values_from = var_y) %>%
+  select(-sub) %>%
+  as.matrix()
+
+L <- dat_ms %>%
+  group_by(sub, task) %>%
+  summarise(n_y = n(), .groups = "drop") %>%
+  pivot_wider(names_from = task, values_from = n_y) %>%
+  select(-sub) %>%
+  as.matrix()
+
+I <- nrow(ybar)
+
+data_list <- list(
+  ybar      = ybar,
+  V         = V,
+  L         = L,
+  I         = I,
+  mu.m      = c(35, 37),
+  mu.sd     = c(50, 50),
+  sig.lower = c(1, 1),
+  sig.upper = c(50, 50),
+  tau.scale = c(10, 10)
+)
+
+#inits <- list(
+#  rho   = 0,
+#  mu    = c(35, 37),
+#  sigma = c(10, 10),
+#  pTau  = c(0.01, 0.01)
+#)
+
+# log scale inits
+inits <- list(
+  rho   = 0,
+  mu    = c(3.56, 3.61),
+  sigma = c(0.3, 0.3),
+  pTau  = c(1, 1)
+)
+```
+
+```{r}
+model_fit <- jags.model(
+  textConnection(model_string),
+  data     = data_list,
+  inits    = inits,
+  n.chains = 4,
+  quiet    = TRUE
+)
+
+samps <- coda.samples(
+  model_fit,
+  variable.names = c("rho", "mu", "sigma", "pTau", "theta", "postPred"),
+  n.iter = 5000
+)
+```
+
+```{r}
+df_samps2 <- as.data.frame(as.matrix(samps))
+
+pp_cols_1 <- grep("postPred\\[.*,1\\]", names(df_samps2), value = TRUE)
+pp_cols_2 <- grep("postPred\\[.*,2\\]", names(df_samps2), value = TRUE)
+
+postpred_df2 <- data.frame(
+  int = unlist(exp(df_samps2[, pp_cols_1])),
+  sim = unlist(exp(df_samps2[, pp_cols_2]))
+)
+
+mode_int_pp2 <- get_mode(postpred_df2$int)
+mode_sim_pp2 <- get_mode(postpred_df2$sim)
+
+ggplot(postpred_df2) +
+  geom_density(aes(x = int, fill = "Integration"), alpha = 0.5) +
+  geom_density(aes(x = sim, fill = "Simultaneity"), alpha = 0.5) +
+  geom_vline(xintercept = mode_int_pp2, color = "red",   linetype = "dashed") +
+  geom_vline(xintercept = mode_sim_pp2, color = "black", linetype = "dashed") +
+  scale_fill_manual(values = c("Integration" = "lightblue",
+                               "Simultaneity" = "lightgreen")) +
+  labs(title    = "Posterior Predictive Distribution",
+       subtitle = paste0("Integration Mode: ",  round(mode_int_pp2, 1), " ms",
+                         "\nSimultaneity Mode: ", round(mode_sim_pp2, 1), " ms"),
+       x = "SOA (ms)", y = "Density", fill = "Task") +
+  theme_minimal()
+```
+
+
+
